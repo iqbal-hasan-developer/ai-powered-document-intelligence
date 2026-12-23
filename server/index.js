@@ -6,7 +6,7 @@ import multer from 'multer';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { allDocuments, getDocument, removeDocument, saveDocument, uploadDir } from './store.js';
-import { extractWithLLM, isSupported, normalizeInvoice, readDocument } from './extract.js';
+import { extractInvoice, extractSpreadsheetInvoices, extractWithLLM, isSupported, mergePageInvoices, normalizeInvoice, readDocument, spreadsheetsWithoutInvoiceHeaders } from './extract.js';
 import { validateInvoice } from './validation.js';
 
 const app = express();
@@ -23,20 +23,50 @@ const upload = multer({
 async function processDocument(doc) {
   doc.status = 'processing';
   doc.updatedAt = new Date().toISOString();
+  doc.error = null;
+  doc.extractionError = null;
   await saveDocument(doc);
   try {
     const content = await readDocument({ path: doc.storagePath, originalname: doc.filename });
-    const text = typeof content === 'string' ? content : content.text;
-    const result = await extractWithLLM(text, typeof content === 'string' ? [] : content.rows);
+    const text = content.text;
     doc.rawText = text;
-    doc.invoice = result.data;
-    doc.extractionMethod = result.method;
-    if (process.env.OPENAI_API_KEY) {
+    doc.extractionMetadata = { ...content.metadata, pages: content.pages, sheets: content.sheets?.map((sheet) => ({ name: sheet.name, rowCount: sheet.rowCount, columnCount: sheet.columnCount, hidden: sheet.hidden })) || [] };
+    let invoices;
+    if (content.kind === 'spreadsheet') {
+      invoices = extractSpreadsheetInvoices(content.sheets);
+      if (!invoices.length) invoices = [extractInvoice(text)];
+      doc.extractionMethod = 'spreadsheet';
+    } else if (process.env.OPENAI_API_KEY) {
+      try {
+        const result = await extractWithLLM(text);
+        invoices = [normalizeInvoice({ ...result.data, source: { kind: content.kind, pages: content.pages.map((page) => page.page) } })];
+        doc.extractionMethod = result.method;
+      } catch (error) {
+        invoices = [mergePageInvoices(content.pages)];
+        doc.extractionMethod = 'rules_fallback';
+        doc.extractionError = error.message;
+      }
       try { doc.embedding = await createEmbedding(`${doc.filename}\n${text}`); }
       catch (error) { doc.embedding = null; console.warn(`Embedding skipped for ${doc.filename}: ${error.message}`); }
+    } else {
+      invoices = [mergePageInvoices(content.pages)];
+      doc.extractionMethod = 'rules';
     }
-    doc.issues = validateInvoice(doc.invoice, allDocuments(), doc.id);
-    if (text.trim().length < 20) doc.issues.push({ code: 'low_text_extraction', field: null, severity: 'warning', message: 'Very little text was extracted. Check the source image quality and review all fields.' });
+    doc.invoices = invoices.map((invoice) => normalizeInvoice(invoice));
+    doc.invoice = doc.invoices[0] || normalizeInvoice({});
+    doc.invoiceIssues = doc.invoices.map((invoice) => validateInvoice(invoice, allDocuments(), doc.id));
+    const processingIssues = [];
+    if (content.kind === 'spreadsheet') {
+      for (const sheetName of spreadsheetsWithoutInvoiceHeaders(content.sheets)) processingIssues.push({ code: 'missing_spreadsheet_headers', field: null, severity: 'warning', message: `No recognized invoice header row was found in sheet "${sheetName}".` });
+    }
+    for (const page of content.pages) {
+      if (page.error) processingIssues.push({ code: 'page_processing_error', field: null, severity: 'error', message: `Page ${page.page}: ${page.error}` });
+      else if (page.source.includes('ocr') && page.confidence != null && page.confidence < 70) processingIssues.push({ code: 'low_ocr_confidence', field: null, severity: 'warning', message: `OCR confidence for page ${page.page} was ${Math.round(page.confidence)}%. Verify extracted values against the source.` });
+    }
+    if (text.trim().length < 20) processingIssues.push({ code: 'low_text_extraction', field: null, severity: 'warning', message: 'Very little text was extracted. Check the source image quality and review all fields.' });
+    if (doc.extractionError) processingIssues.push({ code: 'llm_fallback', field: null, severity: 'warning', message: `OpenAI extraction failed; local extraction was used. ${doc.extractionError}` });
+    doc.processingIssues = processingIssues;
+    doc.issues = [...doc.invoiceIssues.flat(), ...processingIssues];
     doc.status = 'needs_review';
     doc.processedAt = new Date().toISOString();
     doc.error = null;
@@ -67,13 +97,20 @@ function publicDoc(doc) {
 }
 
 async function createEmbedding(text) {
-  const response = await fetch('https://api.openai.com/v1/embeddings', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model: process.env.OPENAI_EMBEDDING_MODEL || 'text-embedding-3-small', input: text.slice(0, 18000) }),
-  });
-  if (!response.ok) throw new Error(`Embedding request failed (${response.status})`);
-  return (await response.json()).data[0].embedding;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), Number(process.env.OPENAI_TIMEOUT_MS || 20_000));
+  try {
+    const response = await fetch('https://api.openai.com/v1/embeddings', {
+      method: 'POST', signal: controller.signal,
+      headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: process.env.OPENAI_EMBEDDING_MODEL || 'text-embedding-3-small', input: text.slice(0, 18000) }),
+    });
+    if (!response.ok) throw new Error(`Embedding request failed (${response.status})`);
+    return (await response.json()).data[0].embedding;
+  } catch (error) {
+    if (error.name === 'AbortError') throw new Error('Embedding request timed out.');
+    throw error;
+  } finally { clearTimeout(timeout); }
 }
 
 function cosine(left, right) {
@@ -90,7 +127,7 @@ app.get('/api/documents', async (req, res) => {
   if (status) docs = docs.filter((doc) => doc.status === status);
   if (query) {
     const queryEmbedding = process.env.OPENAI_API_KEY ? await createEmbedding(query).catch(() => null) : null;
-    if (queryEmbedding) {
+    if (queryEmbedding && docs.every((doc) => Array.isArray(doc.embedding))) {
       docs = docs.map((doc) => ({ doc, score: doc.embedding ? cosine(queryEmbedding, doc.embedding) : 0 }))
         .filter((item) => item.score > 0.2)
         .sort((a, b) => b.score - a.score)
@@ -123,8 +160,13 @@ app.patch('/api/documents/:id', async (req, res) => {
   const doc = getDocument(req.params.id);
   if (!doc) return res.status(404).json({ error: 'Document not found.' });
   if (!req.body.invoice || typeof req.body.invoice !== 'object') return res.status(400).json({ error: 'Provide an invoice object.' });
-  doc.invoice = { ...doc.invoice, ...normalizeInvoice({ ...doc.invoice, ...req.body.invoice }) };
-  doc.issues = validateInvoice(doc.invoice, allDocuments(), doc.id);
+  doc.invoices ||= [doc.invoice];
+  const invoiceIndex = Number.isInteger(req.body.invoiceIndex) ? req.body.invoiceIndex : 0;
+  if (invoiceIndex < 0 || invoiceIndex >= doc.invoices.length) return res.status(400).json({ error: 'invoiceIndex is out of range.' });
+  doc.invoices[invoiceIndex] = normalizeInvoice({ ...doc.invoices[invoiceIndex], ...req.body.invoice });
+  doc.invoice = doc.invoices[0];
+  doc.invoiceIssues = doc.invoices.map((invoice) => validateInvoice(invoice, allDocuments(), doc.id));
+  doc.issues = [...doc.invoiceIssues.flat(), ...(doc.processingIssues || [])];
   doc.status = doc.issues.some((issue) => issue.severity === 'error') ? 'needs_review' : 'reviewed';
   doc.updatedAt = new Date().toISOString();
   doc.history ||= [];

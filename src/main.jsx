@@ -111,12 +111,13 @@ function Stat({ label, value, accent, glyph }) { return <div className="stat"><d
 function Status({ status }) { const names = { queued: 'Queued', processing: 'Processing', needs_review: 'Needs review', reviewed: 'Reviewed', failed: 'Failed' }; return <span className={`status ${status}`}><i/>{names[status] || status}</span>; }
 
 function DocumentPanel({ doc, onClose, onSaved }) {
-  const [invoice, setInvoice] = useState(doc.invoice || {});
+  const [invoiceIndex, setInvoiceIndex] = useState(0);
+  const [invoice, setInvoice] = useState(doc.invoices?.[0] || doc.invoice || {});
   const [saving, setSaving] = useState(false);
-  useEffect(() => setInvoice(doc.invoice || {}), [doc]);
+  useEffect(() => { setInvoiceIndex(0); setInvoice(doc.invoices?.[0] || doc.invoice || {}); }, [doc.id]);
   async function save() {
     setSaving(true);
-    const response = await fetch(`/api/documents/${doc.id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ invoice }) });
+    const response = await fetch(`/api/documents/${doc.id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ invoice, invoiceIndex }) });
     const result = await response.json(); setSaving(false);
     if (response.ok) onSaved(result);
   }
@@ -128,9 +129,12 @@ function DocumentPanel({ doc, onClose, onSaved }) {
     <header className="panel-head"><div><div className="eyebrow">DOCUMENT REVIEW</div><h2>{doc.filename}</h2></div><button className="close" onClick={onClose}>×</button></header>
     <div className="panel-body"><div className="panel-status"><Status status={doc.status}/>{doc.extractionMethod && <span>Extracted with {doc.extractionMethod === 'llm' ? 'AI' : 'local rules'}</span>}</div>
       {doc.error && <div className="error-box">{doc.error}</div>}
+      {(doc.invoices?.length || 0) > 1 && <label className="record-select">Invoice record<select value={invoiceIndex} onChange={(e) => { const index = Number(e.target.value); setInvoiceIndex(index); setInvoice(doc.invoices[index]); }}>
+        {doc.invoices.map((item, index) => <option value={index} key={index}>{index + 1}. {item.invoiceNumber || 'Unnumbered invoice'}{item.source?.sheet ? ` · ${item.source.sheet} row ${item.source.rows?.[0]}` : ''}</option>)}
+      </select></label>}
       <h3>Invoice details</h3><div className="fields">{fields.map(([key, label]) => <label key={key}>{label}<input value={invoice[key] ?? ''} onChange={(e) => setInvoice({ ...invoice, [key]: e.target.value || null })} placeholder="Not found" /></label>)}</div>
       {doc.issues?.length > 0 && <><h3 className="issues-title">Validation checks <span>{doc.issues.length}</span></h3><div className="issues">{doc.issues.map((issue, index) => <div className={`issue ${issue.severity}`} key={`${issue.code}-${index}`}><b>{issue.severity === 'error' ? '!' : 'i'}</b><span>{issue.message}</span></div>)}</div></>}
-      {invoice.lineItems?.length > 0 && <><h3>Line items</h3><div className="line-items">{invoice.lineItems.map((line, i) => <div key={i}><span>{line.description}</span><b>{line.amount}</b></div>)}</div></>}
+      {invoice.lineItems?.length > 0 && <><h3>Line items</h3><div className="line-items">{invoice.lineItems.map((line, i) => <div key={i}><span>{line.description}</span><span>{line.quantity ?? '—'}</span><span>{line.unitPrice ?? '—'}</span><b>{line.amount ?? '—'}</b></div>)}</div></>}
       {doc.rawText && <details className="raw-text"><summary>View extracted text</summary><pre>{doc.rawText}</pre></details>}
     </div>
     <footer className="panel-footer"><a className="secondary source-link" href={`/api/documents/${doc.id}/source`} target="_blank" rel="noreferrer">View source file ↗</a><button className="secondary" onClick={reprocess}>Reprocess</button><button className="primary" onClick={save} disabled={saving}>{saving ? 'Saving…' : 'Save review'}</button></footer>

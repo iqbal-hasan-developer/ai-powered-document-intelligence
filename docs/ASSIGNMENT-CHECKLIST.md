@@ -1,4 +1,28 @@
-# Assignment checklist
+# Milestone 1 acceptance checklist
+
+Verified on the synthetic fixtures and local toolchain on 2026-12-23. “Complete” means the checked behavior passed in this environment; it does not claim production readiness.
+
+| Acceptance criterion | Status | Evidence / limit |
+| --- | --- | --- |
+| Digital PDF extraction | Complete | `tests/document-processing.test.js`; ordered page content and metadata. |
+| Scanned PDF OCR | Complete | Real Poppler render + English Tesseract OCR fixture. |
+| Mixed digital/scanned PDF | Complete | Per-page digital/OCR routing and source metadata. |
+| Multi-page PDF order | Complete | Two-page digital and mixed fixtures preserve page numbers and order. |
+| JPG, PNG, TIFF processing | Complete | Real OCR fixtures for each format; multi-page TIFF also tested. |
+| XLSX, XLS, CSV processing | Complete | Real file fixtures parsed through the production worker path. |
+| Multiple sheets and rows | Complete | Two-sheet workbooks, multiple rows, blank row, and row provenance asserted. |
+| Line item description/quantity/unit price/amount | Complete | Nullable normalized shape and spreadsheet extraction tested; no missing values are synthesized. |
+| Consistent extraction structure | Complete | Local and mocked model response use normalized nullable invoice records. |
+| Malformed document errors | Complete | Corrupt PDF/workbook and invalid image rejection tested; API queue remains responsive. |
+| Frontend operational | Complete | Vite production build and Playwright browser walkthrough succeed; extracted record rendered and corrected in UI. |
+| Existing API response compatibility | Complete | API smoke verifies legacy `invoice` alongside additive `invoices`, correction, search, and delete. |
+| Automated processing tests | Complete | 27 tests pass, including real parser fixtures and mocked OpenAI behavior. |
+| Regression tests | Complete | Existing helper tests retained and pass. |
+| Production build | Complete | `npm run build` succeeds. |
+| Documentation and limitations | Complete | README, audit, evaluation, and this checklist updated. |
+| Dependency security review | Complete for current npm audit | `npm audit --json`: 0 findings; upstream SheetJS tarball used. |
+
+## Assignment work map
 
 | Brief item | Implementation | Evidence / limit |
 | --- | --- | --- |
@@ -14,8 +38,10 @@
 | Deliverable: recorded walkthrough | `artifacts/document-intelligence-walkthrough.webm`, `docs/WALKTHROUGH.md` | Automated screen recording shows upload, processing, review correction, and search using synthetic data. |
 | Deliverable: AI prompts/disclosure | `docs/PROMPTS_AND_AI_DISCLOSURE.md` | Prompt and assistance disclosure included. |
 
-## Known submission gaps
+## Remaining limitations
 
-- A representative labelled document set from the employer was not supplied, so reported accuracy is only for synthetic invoice snippets.
+- A representative labelled document set from the employer was not supplied, so reported extraction accuracy is only for synthetic invoice snippets. OCR fixtures test successful pipeline execution, not field-level OCR accuracy.
 - LLM extraction and embedding behavior requires an API key and external network access; this path has not been tested with a real account.
-- Production claims for scale, security, uptime, field accuracy, and OCR success rate are outside this local MVP's evidence.
+- OCR uses English. EXIF rotation is applied to image files; automatic deskew and text-orientation detection are not implemented.
+- Spreadsheet formulas use cached results and are not recalculated. Unusual layouts may be reported as unmapped for review.
+- Production claims for scale, security, uptime, field accuracy, and OCR success rate are outside this local MVP's evidence. The app remains a single-user local demo without authentication, malware scanning, encryption at rest, or a durable distributed queue.

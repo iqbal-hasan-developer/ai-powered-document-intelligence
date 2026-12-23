@@ -9,21 +9,26 @@
     "build": "vite build",
     "start": "node server/index.js",
     "evaluate": "node scripts/evaluate.js",
+    "fixtures": "node scripts/generate-test-fixtures.mjs",
     "test": "node --test",
     "walkthrough": "node scripts/record-walkthrough.mjs"
   },
   "dependencies": {
     "@vitejs/plugin-react": "latest",
+    "concurrently": "latest",
+    "dotenv": "latest",
     "express": "latest",
     "multer": "latest",
-    "pdf-parse": "1.1.1",
+    "pdf-parse": "^2.4.5",
     "react": "latest",
     "react-dom": "latest",
+    "sharp": "^0.35.6",
     "tesseract.js": "latest",
     "vite": "latest",
-    "xlsx": "latest",
-    "dotenv": "latest",
-    "concurrently": "latest"
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   },
-  "devDependencies": { "playwright": "^1.66.1" }
+  "devDependencies": {
+    "pdfkit": "^0.21.0",
+    "playwright": "^1.66.1"
+  }
 }

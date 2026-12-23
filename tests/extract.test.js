@@ -40,7 +40,7 @@ test('maps spreadsheet header rows into invoice fields', () => {
 
 test('flags invalid amounts and values that conflict across matching invoice numbers', () => {
   const docs = [{ id: 'source-pdf', filename: 'invoice.pdf', invoice: { invoiceNumber: 'X-4', supplierName: 'Acme', total: '10.00' } }];
-  const issues = validateInvoice({ invoiceNumber: 'X-4', supplierName: 'Acme', total: 'not-money' }, docs, 'source-xlsx');
-  assert(issues.some((issue) => issue.code === 'invalid_numeric' && issue.field === 'total'));
+  const issues = validateInvoice({ invoiceNumber: 'X-4', supplierName: 'Acme', subtotal: 'not-money', total: '11.00' }, docs, 'source-xlsx');
+  assert(issues.some((issue) => issue.code === 'invalid_numeric' && issue.field === 'subtotal'));
   assert(issues.some((issue) => issue.code === 'cross_document_mismatch' && issue.field === 'total'));
 });
