@@ -1,17 +1,15 @@
-# Application walkthrough recording
+# Application walkthrough
 
-## Recording
+## Submission recording
 
-The screen recording at `../artifacts/document-intelligence-walkthrough.webm` shows the dashboard, CSV upload and processing, a total mismatch flagged for review, a manual correction, and invoice search. It uses the synthetic `samples/demo-invoice.csv` only. No API key or customer data appears.
+[Expanded walkthrough](../artifacts/ledgerline-submission-walkthrough.webm) is a 26.28-second, 1440 × 900 browser recording of the working local application.
 
-## Suggested 2-minute walkthrough
+The recording uploads the existing digital and scanned PDF fixtures, opens the original standard XLSX and scrolls to its calculated amounts, corrects the total in the existing CSV fixture, runs a PDF-to-spreadsheet comparison, and searches for the spreadsheet invoice number. The selected PDF and spreadsheet have different invoice identities, so the comparison reports unmatched records. No matching result was fabricated.
 
-1. Start the app with `npm run dev` and open the local Vite URL.
-2. Upload the synthetic `samples/demo-invoice.csv` invoice.
-3. Show queued/processing status, then open the finished document.
-4. Review extracted fields and validation checks; correct a field and save.
-5. Search for the invoice number and show status filtering.
-6. Trigger reprocessing and explain the optional LLM setting and human-review boundary.
-7. Close with the README's production limitations: local JSON storage, single-process queue, no authentication, and the need for a representative evaluation set.
+The original [short recording](../artifacts/document-intelligence-walkthrough.webm) remains available.
 
-Regenerate it with `npm run walkthrough`. Install the Playwright browser first with `npx playwright install chromium`. Do not use API keys or customer data in recordings.
+## Reproduce
+
+Build the frontend with `npm run build`, then run `node scripts/record-submission-walkthrough.mjs`. Playwright Chromium, Poppler and local OCR dependencies must be available. The script uses a new temporary data directory and leaves it in place. It disables the optional provider and refuses to overwrite the default output file. Set `WALKTHROUGH_OUTPUT` to a new path to record another copy.
+
+The script uses the checked-in fixture files and the application's actual API and interface. The CSV correction is calculated from its extracted subtotal and tax.

@@ -1,0 +1,8 @@
+[
+  {
+    "page": 1,
+    "source": "ocr",
+    "text": "=\ni\ni\n: LARKFIELD PACKAGING LTD INVOICE\n: 12 Mill Lane, Example Town, EX1 4AB\n8 VAT reg. GB 000 0000 00\nInvoice number: LF-20481\nInvoice date: 14 October 2026\nPayment due: 13 November 2026\nBill to:\nFernhill Catering Co.\n7 Orchard Row, Example Town, EX2 9ZZ\nLN ee GEE ER\nDescription Qty Unit price Amount\nKraft mailer boxes, pack of 50 4 18.50 74.00\nPacking tape, 48 mm roll 12 2.25 27.00\nBubble wrap, 10 m roll 3 9.80 29.40\nee ea\n| Subtotal 130.40\nVAT 20% 26.08\n|\n: Total due (GBP) 156.48\n{\nPayment by bank transfer within 30 days. Thank you for your order.",
+    "confidence": 85
+  }
+]

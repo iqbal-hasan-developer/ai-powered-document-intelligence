@@ -1,0 +1,63 @@
+{
+  "description": "Original uploaded spreadsheet invoices, copied byte-for-byte into the regression fixtures. Labels come from the assignment preparation requests supplied by the user. Line amounts are labeled only where explicitly provided.",
+  "documents": [
+    {
+      "file": "invoice_01_standard.xlsx",
+      "expected": {
+        "supplierName": "BLUEPEAK OFFICE MART",
+        "customerName": "Cedar Grove Consulting Ltd",
+        "invoiceNumber": "BOM-2026-0418",
+        "invoiceDate": "2026-11-08",
+        "currency": "USD",
+        "subtotal": "156.50",
+        "tax": "12.52",
+        "total": "169.02",
+        "lineItemCount": 4,
+        "lineAmounts": ["65.00", "25.50", "30.00", "36.00"]
+      }
+    },
+    {
+      "file": "invoice_02_multisheet.xlsx",
+      "expected": {
+        "supplierName": "MAPLELINE INDUSTRIAL SUPPLIES",
+        "customerName": "Harborlight Food Services",
+        "invoiceNumber": "MIS-77824",
+        "invoiceDate": "2026-12-02",
+        "currency": "EUR",
+        "subtotal": "603.50",
+        "tax": "60.35",
+        "total": "663.85",
+        "lineItemCount": 6,
+        "lineAmounts": ["115.00", "112.80", "104.70", "68.00", "90.00", "113.00"]
+      }
+    },
+    {
+      "file": "invoice_03_legacy.xls",
+      "expected": {
+        "supplierName": "SUNRIDGE ELECTRONICS",
+        "customerName": "Westfield Learning Academy",
+        "invoiceNumber": "SRE-2026-00931",
+        "invoiceDate": "2026-10-19",
+        "currency": "GBP",
+        "subtotal": "310.90",
+        "tax": "62.18",
+        "total": "373.08",
+        "lineItemCount": 4
+      }
+    },
+    {
+      "file": "invoice_04_csv.csv",
+      "expected": {
+        "supplierName": "ORCHARD & STONE WHOLESALE",
+        "customerName": "Meadowbrook Retail Group",
+        "invoiceNumber": "OSW-CSV-2026-52",
+        "invoiceDate": "2026-12-11",
+        "currency": "USD",
+        "subtotal": "213.10",
+        "tax": "15.98",
+        "total": "229.08",
+        "lineItemCount": 4
+      }
+    }
+  ]
+}

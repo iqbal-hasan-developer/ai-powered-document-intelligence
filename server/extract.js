@@ -2,15 +2,33 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { execFile } from 'node:child_process';
+import { execFile, fork } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
 import { PDFParse } from 'pdf-parse';
-import sharp from 'sharp';
-import { createWorker } from 'tesseract.js';
+import { performance } from 'node:perf_hooks';
+import { fileURLToPath } from 'node:url';
+import { runWithDeadline } from './deadline.js';
 import { decimalString, normalizeDate } from './normalization.js';
+import { amountCellInfo, resolveSpreadsheetAmount } from './spreadsheet-amounts.js';
+import { extractInvoiceEntities } from './invoice-entities.js';
+import { extractInvoiceTotal } from './invoice-totals.js';
+import { extractOcrLineItems, normalizeOcrInvoiceText } from './ocr-invoice-text.js';
+import { extractOcrEntities } from './ocr-invoice-entities.js';
+import { extractOcrFinancials } from './ocr-invoice-financials.js';
+import { extractOcrArticleRows } from './ocr-invoice-articles.js';
 
 const runFile = promisify(execFile);
-const MAX_PDF_PAGES = Number(process.env.MAX_PDF_PAGES || 100);
+function configuredInteger(name, fallback, minimum, maximum) {
+  const raw = process.env[name];
+  if (raw == null || raw === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < minimum || value > maximum) throw new Error(`${name} must be an integer from ${minimum} to ${maximum}.`);
+  return value;
+}
+const MAX_PDF_PAGES = configuredInteger('MAX_PDF_PAGES', 100, 1, 1000);
+const PDF_TEXT_BATCH_PAGES = configuredInteger('PDF_TEXT_BATCH_PAGES', 25, 1, 100);
+const MAX_PDF_TEXT_CHARS = configuredInteger('MAX_PDF_TEXT_CHARS', 10_000_000, 1000, 50_000_000);
+const MAX_PDF_PROCESSING_MS = configuredInteger('MAX_PDF_PROCESSING_MS', 600_000, 1000, 1_800_000);
 const MAX_IMAGE_PAGES = Number(process.env.MAX_IMAGE_PAGES || 20);
 const MAX_IMAGE_PIXELS = Number(process.env.MAX_IMAGE_PIXELS || 40_000_000);
 const MAX_DOCUMENT_OCR_MS = Number(process.env.MAX_DOCUMENT_OCR_MS || 300_000);
@@ -59,36 +77,59 @@ function usableDigitalText(text) {
   return text.length >= 35 && tokens.length >= 5;
 }
 
-async function withTimeout(promise, timeoutMs, message, onTimeout) {
-  let timer;
+let nextOcrRequestId = 1;
+function stopOcrProcess(child) {
+  if (!child || child.exitCode != null || child.signalCode != null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const finish = () => { clearTimeout(escalate); resolve(); };
+    child.once('exit', finish);
+    const escalate = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 500);
+    try { child.kill('SIGTERM'); } catch { finish(); }
+  });
+}
+
+async function createOcrProcess(deadlineAt, now = () => performance.now()) {
+  const script = fileURLToPath(new URL('./ocr-worker.js', import.meta.url));
+  const child = fork(script, [], { execArgv: [], stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true, serialization: 'advanced' });
+  const ready = new Promise((resolve, reject) => {
+    child.on('message', (message) => {
+      if (message.type === 'ready') resolve();
+      else if (message.type === 'startup_error') reject(new Error(message.error));
+    });
+    child.once('error', reject);
+    child.once('exit', (code) => reject(new Error(`OCR worker process exited during startup (${code ?? 'terminated'}).`)));
+  });
   try {
-    return await Promise.race([
-      promise,
-      new Promise((_, reject) => { timer = setTimeout(() => { void onTimeout?.(); reject(new Error(message)); }, timeoutMs); }),
-    ]);
-  } finally { clearTimeout(timer); }
+    await runWithDeadline(() => ready, { deadlineAt, timeoutMs: OCR_TIMEOUT_MS, label: 'OCR worker initialization', cancel: () => stopOcrProcess(child), now });
+  } catch (error) {
+    await stopOcrProcess(child);
+    throw error;
+  }
+  return child;
 }
 
-async function createOcrWorker() {
-  const pending = createWorker('eng');
-  return withTimeout(pending, OCR_TIMEOUT_MS, 'OCR worker initialization timed out. Check local Tesseract language data/network setup.', () => { void pending.then((worker) => worker.terminate()).catch(() => {}); });
+async function requestOcr(child, message, deadlineAt, timeoutMs, label, now = () => performance.now()) {
+  const id = nextOcrRequestId++;
+  const response = new Promise((resolve, reject) => {
+    const onMessage = (message) => {
+      if (message.id !== id) return;
+      child.off('message', onMessage);
+      child.off('exit', onExit);
+      if (message.error) reject(new Error(message.error));
+      else resolve(message);
+    };
+    const onExit = () => { child.off('message', onMessage); reject(new Error('OCR worker process exited during processing.')); };
+    child.on('message', onMessage);
+    child.once('exit', onExit);
+    child.send({ ...message, id });
+  });
+  return runWithDeadline(() => response, { deadlineAt, timeoutMs, label, cancel: () => stopOcrProcess(child), now });
 }
 
-async function recognize(worker, image) {
-  const result = await withTimeout(worker.recognize(image), OCR_TIMEOUT_MS, 'OCR recognition timed out.', () => worker.terminate());
-  const confidence = Number.isFinite(result.data.confidence) ? Math.max(0, Math.min(100, result.data.confidence)) : null;
-  return { text: normalizeText(result.data.text), confidence };
-}
-
-async function preprocessImage(input, page = 0) {
-  return sharp(input, { page, pages: 1, limitInputPixels: MAX_IMAGE_PIXELS })
-    .rotate()
-    .resize({ width: 2800, height: 2800, fit: 'inside', withoutEnlargement: true })
-    .greyscale()
-    .normalize()
-    .withMetadata({ density: 300 })
-    .png()
-    .toBuffer();
+async function recognize(child, filePath, page, deadlineAt, now = () => performance.now(), includeHeader = false) {
+  const result = await requestOcr(child, { type: 'recognize', path: filePath, page, includeHeader }, deadlineAt, OCR_TIMEOUT_MS, 'OCR recognition', now);
+  const confidence = Number.isFinite(result.confidence) ? Math.max(0, Math.min(100, result.confidence)) : null;
+  return { text: normalizeText(result.text), confidence, ...(result.headerOcr ? { headerOcr: result.headerOcr } : {}) };
 }
 
 function popplerBinary() {
@@ -96,109 +137,153 @@ function popplerBinary() {
   return process.env.POPPLER_PATH ? path.join(process.env.POPPLER_PATH, name) : name;
 }
 
-async function renderPdfPage(filePath, pageNumber, bounds, tempDir) {
+async function renderPdfPage(filePath, pageNumber, bounds, tempDir, deadlineAt, now = performance.now) {
   const dpi = Number(process.env.PDF_OCR_DPI || 150);
   const pixels = bounds.widthPoints * bounds.heightPoints * (dpi / 72) ** 2;
   if (!bounds.widthPoints || !bounds.heightPoints || pixels > MAX_IMAGE_PIXELS) {
     throw new Error(`Page ${pageNumber} exceeds the configured OCR pixel limit.`);
   }
   const prefix = path.join(tempDir, `page-${pageNumber}`);
+  const controller = new AbortController();
   try {
-    await runFile(popplerBinary(), ['-f', String(pageNumber), '-l', String(pageNumber), '-singlefile', '-png', '-r', String(dpi), filePath, prefix], { timeout: 30_000, windowsHide: true, maxBuffer: 1024 * 1024 });
+    await runWithDeadline((timeoutMs) => runFile(popplerBinary(), ['-f', String(pageNumber), '-l', String(pageNumber), '-singlefile', '-png', '-r', String(dpi), filePath, prefix], { timeout: timeoutMs, killSignal: 'SIGTERM', signal: controller.signal, windowsHide: true, maxBuffer: 1024 * 1024 }), {
+      deadlineAt, timeoutMs: 30_000, label: `PDF page ${pageNumber} rendering`, cancel: () => controller.abort(), now,
+    });
   } catch (error) {
     if (error.code === 'ENOENT') throw new Error('Scanned PDF OCR requires Poppler (pdftoppm). Install Poppler or set POPPLER_PATH.');
+    if (error.code === 'ETIMEDOUT' || error.killed) {
+      const timeoutError = new Error(`PDF page ${pageNumber} rendering timed out.`);
+      timeoutError.code = 'OPERATION_TIMEOUT';
+      throw timeoutError;
+    }
+    if (error.code === 'PROCESSING_DEADLINE' || error.code === 'OPERATION_TIMEOUT') throw error;
     throw new Error(`Could not render PDF page ${pageNumber}: ${error.message}`);
   }
   return `${prefix}.png`;
 }
 
-async function readPdf(file) {
-  const buffer = new Uint8Array(await fs.readFile(file.path));
+async function readPdf(file, options = {}) {
+  const { onProgress } = options;
+  const now = options.now || (() => performance.now());
+  const startedAt = now();
+  const processingDeadline = options.deadlineAt ?? startedAt + MAX_PDF_PROCESSING_MS;
+  const ocrDeadline = Math.min(processingDeadline, options.ocrDeadlineAt ?? startedAt + MAX_DOCUMENT_OCR_MS);
+  const readController = new AbortController();
+  const source = await runWithDeadline(() => fs.readFile(file.path, { signal: readController.signal }), {
+    deadlineAt: processingDeadline, timeoutMs: PDF_TIMEOUT_MS, label: 'PDF source read', cancel: () => readController.abort(), now,
+  });
+  const buffer = new Uint8Array(source);
   const parser = new PDFParse({ data: buffer });
-  let worker;
+  let ocrProcess;
   let tempDir;
-  const ocrDeadline = Date.now() + MAX_DOCUMENT_OCR_MS;
+  let parserDestroyed = false;
+  const parse = (label, operation) => runWithDeadline(operation, {
+    deadlineAt: processingDeadline, timeoutMs: PDF_TIMEOUT_MS, label,
+    cancel: async () => { parserDestroyed = true; await parser.destroy().catch(() => {}); }, now,
+  });
   try {
-    const info = await withTimeout(parser.getInfo(), PDF_TIMEOUT_MS, `PDF metadata parsing timed out after ${PDF_TIMEOUT_MS} ms.`);
+    const info = await parse('PDF metadata parsing', () => parser.getInfo());
     if (info.total > MAX_PDF_PAGES) throw new Error(`PDF has ${info.total} pages; configured maximum is ${MAX_PDF_PAGES}.`);
-    const [parsed, pageInfo] = await Promise.all([
-      withTimeout(parser.getText({ pageJoiner: '' }), PDF_TIMEOUT_MS, `PDF text extraction timed out after ${PDF_TIMEOUT_MS} ms.`),
-      withTimeout(parser.getInfo({ parsePageInfo: true }), PDF_TIMEOUT_MS, `PDF page metadata parsing timed out after ${PDF_TIMEOUT_MS} ms.`),
-    ]);
-    const pages = parsed.pages.map((page, index) => ({
-      page: page.num,
-      digitalText: normalizeText(page.text),
-      text: normalizeText(page.text),
-      source: normalizeText(page.text) ? 'digital' : 'empty',
-      confidence: null,
-      error: null,
-      widthPoints: pageInfo.pages?.[index]?.width || 612,
-      heightPoints: pageInfo.pages?.[index]?.height || 792,
-    }));
-    for (const page of pages) {
-      if (page.error || usableDigitalText(page.digitalText)) continue;
-      if (Date.now() >= ocrDeadline) {
-        page.source = 'error';
-        page.error = `Document OCR exceeded the ${MAX_DOCUMENT_OCR_MS} ms total time limit.`;
+    onProgress?.({ phase: 'extracting_text', pagesCompleted: 0, pagesTotal: info.total });
+    const pageInfo = await parse('PDF page metadata parsing', () => parser.getInfo({ parsePageInfo: true }));
+    const pages = [];
+    let extractedCharacters = 0;
+    for (let firstPage = 1; firstPage <= info.total; firstPage += PDF_TEXT_BATCH_PAGES) {
+      if (now() >= processingDeadline) { const error = new Error('PDF processing stopped at the document deadline.'); error.code = 'PROCESSING_DEADLINE'; throw error; }
+      const requestedPages = Array.from({ length: Math.min(PDF_TEXT_BATCH_PAGES, info.total - firstPage + 1) }, (_, offset) => firstPage + offset);
+      let parsed;
+      try {
+        parsed = await parse(`PDF text extraction for pages ${firstPage}-${requestedPages.at(-1)}`, () => parser.getText({ partial: requestedPages, pageJoiner: '' }));
+      } catch (error) {
+        if (error.code === 'OPERATION_TIMEOUT' || error.code === 'PROCESSING_DEADLINE') throw error;
+        for (const pageNumber of requestedPages) {
+          const bounds = pageInfo.pages?.[pageNumber - 1] || {};
+          pages.push({ page: pageNumber, digitalText: '', text: '', source: 'error', confidence: null, error: `Text extraction failed for page ${pageNumber}.`, widthPoints: bounds.width || 612, heightPoints: bounds.height || 792 });
+        }
+        onProgress?.({ phase: 'extracting_text', pagesCompleted: Math.min(info.total, firstPage + requestedPages.length - 1), pagesTotal: info.total });
         continue;
       }
-      if (!worker) worker = await createOcrWorker();
+      const batch = new Map(parsed.pages.map((page) => [page.num, page]));
+      for (const pageNumber of requestedPages) {
+        const extracted = batch.get(pageNumber);
+        const digitalText = normalizeText(extracted?.text);
+        const bounds = pageInfo.pages?.[pageNumber - 1] || {};
+        extractedCharacters += digitalText.length;
+        if (extractedCharacters > MAX_PDF_TEXT_CHARS) throw new Error(`PDF extracted text exceeds the configured ${MAX_PDF_TEXT_CHARS}-character limit.`);
+        pages.push({ page: pageNumber, digitalText, text: digitalText, source: extracted ? (digitalText ? 'digital' : 'empty') : 'error', confidence: null, error: extracted ? null : `Text extraction returned no result for page ${pageNumber}.`, widthPoints: bounds.width || 612, heightPoints: bounds.height || 792 });
+      }
+      onProgress?.({ phase: 'extracting_text', pagesCompleted: Math.min(info.total, firstPage + requestedPages.length - 1), pagesTotal: info.total });
+    }
+    for (const page of pages) {
+      if (usableDigitalText(page.digitalText)) continue;
+      if (now() >= ocrDeadline) { const error = new Error('PDF OCR stopped at the document OCR deadline.'); error.code = 'PROCESSING_DEADLINE'; throw error; }
+      if (now() >= processingDeadline) { const error = new Error('PDF processing stopped at the document deadline.'); error.code = 'PROCESSING_DEADLINE'; throw error; }
+      if (!ocrProcess) ocrProcess = await (options.createOcrProcess || createOcrProcess)(ocrDeadline, now);
       if (!tempDir) tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ledgerline-pdf-'));
       try {
-        const renderedPath = await renderPdfPage(file.path, page.page, page, tempDir);
-        const image = await preprocessImage(renderedPath);
-        const ocr = await recognize(worker, image);
+        const renderedPath = await (options.renderPdfPage || renderPdfPage)(file.path, page.page, page, tempDir, ocrDeadline, now);
+        const ocr = await (options.recognize || recognize)(ocrProcess, renderedPath, 0, ocrDeadline, now);
         page.ocrText = ocr.text;
         page.confidence = ocr.confidence;
         page.text = [page.digitalText, ocr.text].filter(Boolean).join('\n');
         page.source = page.digitalText ? 'digital+ocr' : 'ocr';
+        page.error = null;
+        extractedCharacters += ocr.text.length;
+        if (extractedCharacters > MAX_PDF_TEXT_CHARS) {
+          const limitError = new Error(`PDF extracted text exceeds the configured ${MAX_PDF_TEXT_CHARS}-character limit.`);
+          limitError.code = 'PDF_TEXT_LIMIT';
+          throw limitError;
+        }
+        onProgress?.({ phase: 'ocr', pagesCompleted: page.page, pagesTotal: info.total });
       } catch (error) {
+        if (error.code === 'PDF_TEXT_LIMIT' || error.code === 'PROCESSING_DEADLINE' || error.code === 'OPERATION_TIMEOUT') throw error;
         page.source = page.digitalText ? 'digital+ocr_error' : 'error';
         page.error = error.message;
+        onProgress?.({ phase: 'ocr', pagesCompleted: page.page, pagesTotal: info.total });
       }
     }
     const text = pages.map((page) => `--- Page ${page.page} [${page.source}] ---\n${page.text}`).join('\n\n');
-    return { kind: 'pdf', text, pages: pages.map(({ widthPoints: _w, heightPoints: _h, ...page }) => page), sheets: [], metadata: { pageCount: info.total, pdfInfo: info.info || null, pdfMetadata: info.metadata || null } };
+    return { kind: 'pdf', text, pages: pages.map(({ widthPoints: _w, heightPoints: _h, ...page }) => page), sheets: [], metadata: { pageCount: info.total, digitalPages: pages.filter((page) => page.source === 'digital').length, ocrPages: pages.filter((page) => page.source === 'ocr').length, failedPages: pages.filter((page) => page.source === 'error' || page.source.endsWith('_error')).length, pdfInfo: info.info || null, pdfMetadata: info.metadata || null } };
   } finally {
-    if (worker) await worker.terminate().catch(() => {});
+    if (ocrProcess) await (options.stopOcrProcess || stopOcrProcess)(ocrProcess);
     if (tempDir) await fs.rm(tempDir, { recursive: true, force: true });
-    await parser.destroy().catch(() => {});
+    if (!parserDestroyed) await parser.destroy().catch(() => {});
   }
 }
 
 async function readImage(file, detectedFormat) {
-  const metadata = await sharp(file.path, { pages: -1, limitInputPixels: MAX_IMAGE_PIXELS }).metadata();
-  const pages = metadata.pages || 1;
-  if (!metadata.width || !metadata.height) throw new Error('Image dimensions could not be read.');
-  if (metadata.width * metadata.height > MAX_IMAGE_PIXELS) throw new Error(`Image exceeds the ${MAX_IMAGE_PIXELS}-pixel per-page limit.`);
-  if (pages > MAX_IMAGE_PAGES) throw new Error(`Image has ${pages} pages; configured maximum is ${MAX_IMAGE_PAGES}.`);
-  if (metadata.width * metadata.height * pages > MAX_IMAGE_PIXELS * 3) throw new Error('Multipage image exceeds the configured aggregate pixel limit.');
-  const worker = await createOcrWorker();
+  const startedAt = performance.now();
+  const ocrDeadline = startedAt + MAX_DOCUMENT_OCR_MS;
+  const worker = await createOcrProcess(ocrDeadline);
   const extracted = [];
-  const ocrDeadline = Date.now() + MAX_DOCUMENT_OCR_MS;
+  let metadata;
+  let pages;
   try {
+    const metadataResult = await requestOcr(worker, { type: 'metadata', path: file.path }, ocrDeadline, OCR_TIMEOUT_MS, 'Image metadata parsing');
+    metadata = metadataResult.metadata;
+    pages = metadata.pages || 1;
+    if (!metadata.width || !metadata.height) throw new Error('Image dimensions could not be read.');
+    if (metadata.width * metadata.height > MAX_IMAGE_PIXELS) throw new Error(`Image exceeds the ${MAX_IMAGE_PIXELS}-pixel per-page limit.`);
+    if (pages > MAX_IMAGE_PAGES) throw new Error(`Image has ${pages} pages; configured maximum is ${MAX_IMAGE_PAGES}.`);
+    if (metadata.width * metadata.height * pages > MAX_IMAGE_PIXELS * 3) throw new Error('Multipage image exceeds the configured aggregate pixel limit.');
     for (let page = 0; page < pages; page += 1) {
-      if (Date.now() >= ocrDeadline) {
-        extracted.push({ page: page + 1, source: 'error', text: '', confidence: null, error: `Document OCR exceeded the ${MAX_DOCUMENT_OCR_MS} ms total time limit.` });
-        continue;
-      }
       try {
-        const input = await preprocessImage(file.path, page);
-        const result = await recognize(worker, input);
-        extracted.push({ page: page + 1, source: 'ocr', text: result.text, confidence: result.confidence, error: null });
+        const result = await recognize(worker, file.path, page, ocrDeadline, undefined, true);
+        extracted.push({ page: page + 1, source: 'ocr', text: result.text, confidence: result.confidence, error: null, ...(result.headerOcr ? { headerOcr: result.headerOcr } : {}) });
       } catch (error) {
+        if (error.code === 'PROCESSING_DEADLINE' || error.code === 'OPERATION_TIMEOUT') throw error;
         extracted.push({ page: page + 1, source: 'error', text: '', confidence: null, error: error.message });
       }
     }
-  } finally { await worker.terminate().catch(() => {}); }
+  } finally { await stopOcrProcess(worker); }
   const text = extracted.map((page) => `--- Image page ${page.page} [ocr] ---\n${page.text}`).join('\n\n');
   return { kind: 'image', text, pages: extracted, sheets: [], metadata: { format: detectedFormat, width: metadata.width, height: metadata.height, pageCount: pages, orientation: metadata.orientation || null } };
 }
 
-function spreadsheetWorker(filePath) {
+function spreadsheetWorker(filePath, format) {
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL('./spreadsheet-worker.js', import.meta.url), {
-      workerData: { path: filePath, maxRows: MAX_SHEET_ROWS, maxColumns: MAX_SHEET_COLUMNS, maxSheets: MAX_SHEET_COUNT },
+      workerData: { path: filePath, format, maxRows: MAX_SHEET_ROWS, maxColumns: MAX_SHEET_COLUMNS, maxSheets: MAX_SHEET_COUNT },
       resourceLimits: { maxOldGenerationSizeMb: 128, maxYoungGenerationSizeMb: 32 },
     });
     let settled = false;
@@ -219,11 +304,11 @@ function spreadsheetWorker(filePath) {
   });
 }
 
-export async function readDocument(file) {
+export async function readDocument(file, options = {}) {
   const detected = await detectDocumentFormat(file);
-  if (detected === '.pdf') return readPdf(file);
+  if (detected === '.pdf') return readPdf(file, options);
   if (['.jpg', '.png', '.tif'].includes(detected)) return readImage(file, detected);
-  const result = await spreadsheetWorker(file.path);
+  const result = await spreadsheetWorker(file.path, detected);
   const text = result.sheets.map((sheet) => `--- Sheet ${sheet.name} ---\n${sheet.rows.map((row) => `Row ${row.rowNumber}: ${row.cells.map((cell) => cell?.display ?? cell?.value ?? '').join(' | ')}`).join('\n')}`).join('\n\n');
   return { kind: 'spreadsheet', text, pages: [], sheets: result.sheets, metadata: { format: detected, sheetCount: result.sheets.length } };
 }
@@ -231,8 +316,8 @@ export async function readDocument(file) {
 const headerAliases = {
   invoiceNumber: ['invoice', 'invoice no', 'invoice number', 'invoice #', 'inv no', 'inv number', 'bill no', 'bill number', 'bill #'],
   invoiceDate: ['date', 'invoice date', 'bill date'],
-  supplierName: ['supplier', 'supplier name', 'vendor', 'vendor name', 'from'],
-  customerName: ['customer', 'customer name', 'buyer', 'buyer name', 'bill to', 'client'],
+  supplierName: ['supplier', 'supplier name', 'seller', 'seller name', 'vendor', 'vendor name', 'from', 'issued by', 'sold by', 'merchant'],
+  customerName: ['customer', 'customer name', 'buyer', 'buyer name', 'bill to', 'billed to', 'invoice to', 'sold to', 'purchaser', 'client'],
   subtotal: ['subtotal', 'sub total', 'net amount', 'net total'],
   tax: ['tax', 'vat', 'gst', 'tax amount'],
   total: ['total', 'grand total', 'invoice total', 'amount due', 'gross total'],
@@ -249,8 +334,20 @@ function normalizeHeader(value) {
 
 function cellText(cell) {
   if (cell == null) return '';
-  if (typeof cell === 'object') return String(cell.display ?? cell.value ?? '').trim();
+  if (typeof cell === 'object') return String(cell.type === 'd' ? cell.value ?? '' : cell.display ?? cell.value ?? '').trim();
   return String(cell).trim();
+}
+
+function sheetNumericText(cell) {
+  if (cell && typeof cell === 'object' && cell.type === 'n' && typeof cell.value === 'number') return String(cell.value);
+  return cellText(cell);
+}
+
+function sheetLineSource(sheet, row, columns) {
+  const cells = row.cells || [];
+  const at = (field) => columns[field] >= 0 ? cells[columns[field]] : null;
+  const amount = amountCellInfo(at('amount'), at('quantity'), at('unitPrice'));
+  return { sheet, row: row.rowNumber, ...(amount.state === 'value' ? {} : { amount }) };
 }
 
 function headerMap(cells) {
@@ -265,6 +362,12 @@ function headerMap(cells) {
 
 function normalizeMoney(value) {
   return value == null || value === '' ? null : decimalString(value) ?? String(value).trim();
+}
+
+function normalizeLinePrice(value, source) {
+  const normalized = normalizeMoney(value);
+  const fraction = source?.articleCode && String(value).match(/^\d+\.(\d{3,})$/)?.[1];
+  return fraction && normalized ? normalized.split('.')[0] + '.' + normalized.split('.')[1].padEnd(fraction.length, '0') : normalized;
 }
 
 function normalizeScalar(value) {
@@ -288,6 +391,14 @@ function invoiceFromValues(values, source) {
 
 function extractLineItems(text) {
   const lines = String(text).split(/\r?\n/);
+  const labeled = [];
+  for (const line of lines) {
+    const row = line.trim().match(/^\d+[.)]\s*(.+?)\s*\|\s*(?:qty|quantity)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*\|\s*unit price\s*[:=]?\s*([^|]+?)\s*\|\s*(?:line )?amount\s*[:=]?\s*([^|]+?)\s*$/i);
+    if (row && decimalString(row[3]) != null && decimalString(row[4]) != null) {
+      labeled.push({ description: row[1], quantity: row[2], unitPrice: normalizeMoney(row[3]), amount: normalizeMoney(row[4]) });
+    }
+  }
+  if (labeled.length) return labeled;
   const headerIndex = lines.findIndex((line) => {
     const h = normalizeHeader(line);
     return /description|item/.test(h) && /qty|quantity/.test(h) && /price|rate/.test(h) && /amount|total/.test(h);
@@ -295,33 +406,59 @@ function extractLineItems(text) {
   if (headerIndex < 0) return [];
   const items = [];
   for (const line of lines.slice(headerIndex + 1)) {
-    if (/subtotal|tax|grand total|amount due|invoice total/i.test(line)) break;
+    if (/^\s*(?:sub\s*total|tax|gst|vat|grand total|total|amount due|invoice total)\b/i.test(line)) break;
     const parts = line.trim().split(/\s{2,}|\s*\|\s*/).filter(Boolean);
-    if (parts.length < 4) continue;
-    const quantity = parts.at(-3).replace(/,/g, '');
-    const unitPrice = parts.at(-2);
-    const amount = parts.at(-1);
-    if (!/^\d+(?:\.\d+)?$/.test(quantity) || !/\d/.test(unitPrice) || !/\d/.test(amount)) continue;
-    items.push({ description: parts.slice(0, -3).join(' '), quantity, unitPrice: normalizeMoney(unitPrice), amount: normalizeMoney(amount), source: null });
+    let description, quantity, unitPrice, amount;
+    if (parts.length >= 4) {
+      [quantity, unitPrice, amount] = parts.slice(-3);
+      description = parts.slice(0, -3).join(' ').replace(/^\d+[.)]?\s+/, '');
+    } else {
+      // Digital PDFs often collapse table columns to single spaces. Read the
+      // numeric columns from the right so numbers inside descriptions survive.
+      const row = line.trim().match(/^(?:\d+[.)]?\s+)?(.+?)\s+(\d+(?:\.\d+)?)\s+((?:₹|\$|£|€|¥|INR\s*)?\s*\d[\d,]*\.\d{2})\s+((?:₹|\$|£|€|¥|INR\s*)?\s*\d[\d,]*\.\d{2})$/i);
+      if (!row) continue;
+      [, description, quantity, unitPrice, amount] = row;
+    }
+    if (!/^\d+(?:\.\d+)?$/.test(quantity) || decimalString(unitPrice) == null || decimalString(amount) == null) continue;
+    items.push({ description, quantity, unitPrice: normalizeMoney(unitPrice), amount: normalizeMoney(amount), source: null });
   }
   return items;
 }
 
-export function extractInvoice(text, legacyRows = []) {
-  const sourceText = normalizeText(text);
+export function extractInvoice(text, legacyRows = [], { ocr = false, headerOcr = null } = {}) {
+  const sourceText = normalizeText(ocr ? normalizeOcrInvoiceText(text) : text);
   const match = (pattern) => sourceText.match(pattern)?.[1]?.trim() ?? null;
+  const lineMatch = (label, value = '[^\\r\\n]+') => match(new RegExp('^[\\t ]*(?:' + label + ')[\\t ]*(?:[:#-][\\t ]*|[\\t ]+)(' + value + ')[\\t ]*$', 'im'));
+  const moneyValue = '(?:₹|\\$|£|€|¥|INR[\\t ]*)?[\\t ]*\\d[\\d,]*(?:\\.\\d+)?';
+  const entities = ocr ? extractOcrEntities(sourceText, { headerOcr }) : extractInvoiceEntities(sourceText);
+  const financials = ocr ? extractOcrFinancials(sourceText) : null;
+  const totalResult = extractInvoiceTotal(sourceText);
+  const articles = ocr ? extractOcrArticleRows(sourceText) : null;
+  const ocrLines = ocr ? (articles.items.length ? articles : extractOcrLineItems(sourceText)) : null;
+  const currencyCode = '(USD|EUR|GBP|CAD|AUD|BDT|INR|JPY)';
+  const explicitCurrency = lineMatch('currency', '[A-Z]{3}') || (ocr
+    ? sourceText.match(new RegExp('(?:total|amount due|balance due)[ \\t]*\\(' + currencyCode + '\\)', 'i'))?.[1]
+    : sourceText.match(/\b(USD|EUR|GBP|CAD|AUD|BDT|INR|JPY)(?=\b|\d)/i)?.[1]) || null;
   const values = {
-    invoiceNumber: match(/^\s*(?:invoice(?:\s+(?:number|no\.?|#))?|inv(?:\s+(?:no\.?|#))?|bill\s+(?:no\.?|number|#))\s*[:#-]\s*([A-Z0-9][A-Z0-9\/-]{1,30})\s*$/im),
-    invoiceDate: match(/^\s*(?:invoice\s+)?date\s*[:#-]\s*([^\r\n]+)$/im),
-    supplierName: match(/^\s*(?:supplier|vendor|from)\s*[:#-]\s*([^\r\n]+)$/im),
-    customerName: match(/^\s*(?:customer|buyer|client|bill\s*to)\s*[:#-]\s*([^\r\n]+)$/im),
-    subtotal: match(/^\s*(?:sub\s*total|net\s*amount)\s*[:$ ]\s*([\d,.()$£€-]+)\s*$/im),
-    tax: match(/^\s*(?:tax|vat|gst)(?:\s+amount)?\s*[:$ ]\s*([\d,.()$£€-]+)\s*$/im),
-    total: match(/^\s*(?:amount\s+due|grand\s+total|invoice\s+total|total)\s*[:$ ]\s*([\d,.()$£€-]+)\s*$/im),
-    currency: match(/^\s*currency\s*[:#-]\s*([A-Z]{3})\s*$/im) || sourceText.match(/\b(USD|EUR|GBP|CAD|AUD|BDT|INR|JPY)\b/i)?.[1] || null,
-    lineItems: extractLineItems(sourceText),
+    invoiceNumber: lineMatch('invoice(?:[ \\t]+(?:number|no\\.?|#))?|inv(?:[ \\t]+(?:no\\.?|#))?|bill[ \\t]+(?:no\\.?|number|#)', '[A-Z0-9][A-Z0-9/-]{0,60}'),
+    invoiceDate: lineMatch('(?:invoice[ \\t]+)?date'),
+    supplierName: entities.supplierName,
+    customerName: entities.customerName,
+    subtotal: financials ? financials.subtotal : lineMatch('sub[ \\t]*total|net[ \\t]*amount', moneyValue),
+    tax: financials ? financials.tax : lineMatch('(?:tax|vat|gst)(?:[ \\t]+amount)?(?:[ \\t]+at[ \\t]+\\d+(?:\\.\\d+)?%)?', moneyValue),
+    total: financials ? financials.total : totalResult.total,
+    currency: financials ? financials.currency || lineMatch('currency', '[A-Z]{3}') : explicitCurrency || (sourceText.includes('₹') ? 'INR' : null),
+    lineItems: ocrLines ? ocrLines.items : extractLineItems(sourceText),
   };
   const invoice = invoiceFromValues(values, { kind: 'text' });
+  if (!ocr && totalResult.uncertain) invoice.uncertainFields.push('total');
+  if (ocr) {
+    invoice.uncertainFields.push(...entities.uncertainFields, ...financials.uncertainFields, ...ocrLines.uncertainFields);
+    if (headerOcr) {
+      for (const field of ['supplierName', 'customerName']) if (!invoice[field]) invoice.uncertainFields.push(field);
+    }
+    if (!invoice.currency) invoice.uncertainFields.push('currency');
+  }
   if (Array.isArray(legacyRows) && legacyRows.length) {
     const rows = legacyRows.map((cells, index) => ({ rowNumber: index + 1, cells: cells.map((value) => value == null ? null : { value, display: null }) }));
     const structured = extractSpreadsheetInvoices([{ name: 'spreadsheet', rows }])[0];
@@ -330,7 +467,7 @@ export function extractInvoice(text, legacyRows = []) {
   return invoice;
 }
 
-export function extractSpreadsheetInvoices(sheets) {
+function extractTabularInvoices(sheets) {
   const invoices = [];
   for (const sheet of sheets || []) {
     let columns = null;
@@ -359,7 +496,8 @@ export function extractSpreadsheetInvoices(sheets) {
       }
       record.source.rows.push(row.rowNumber);
       if (hasItemColumns && values.description) {
-        record.lineItems.push({ description: values.description, quantity: normalizeScalar(values.quantity), unitPrice: normalizeMoney(values.unitPrice), amount: normalizeMoney(values.amount), source: { sheet: sheet.name, row: row.rowNumber } });
+        const numeric = (field) => columns[field] < 0 ? null : sheetNumericText(cells[columns[field]]);
+        record.lineItems.push({ description: values.description, quantity: normalizeScalar(numeric('quantity')), unitPrice: normalizeMoney(numeric('unitPrice')), amount: normalizeMoney(numeric('amount')), source: sheetLineSource(sheet.name, row, columns) });
       }
       currentInvoice = record;
     }
@@ -368,19 +506,197 @@ export function extractSpreadsheetInvoices(sheets) {
   return invoices;
 }
 
+const metadataFields = ['invoiceNumber', 'invoiceDate', 'supplierName', 'customerName', 'subtotal', 'tax', 'total', 'currency'];
+
+function itemHeader(cells) {
+  const labels = cells.map(cellText).map(normalizeHeader);
+  const columns = Object.fromEntries(['description', 'quantity', 'unitPrice', 'amount'].map((field) =>
+    [field, labels.findIndex((label) => headerAliases[field].includes(label))]));
+  return columns.description >= 0 && columns.quantity >= 0 && (columns.unitPrice >= 0 || columns.amount >= 0) ? columns : null;
+}
+
+function labelField(value) {
+  const label = normalizeHeader(value);
+  return metadataFields.find((field) => headerAliases[field].includes(label)) ?? null;
+}
+
+// Label/value metadata and a separate item table are common in formatted invoices.
+// Collect labels independently of the item columns, including summary rows.
+function extractLabeledSheet(sheet) {
+  const rows = sheet.rows || [];
+  const headerIndex = rows.findIndex((row) => itemHeader(row.cells || []));
+  const values = {};
+  const metadataRows = [];
+  const scanLabels = (row) => {
+    const cells = row.cells || [];
+    let found = false;
+    for (let i = 0; i < cells.length - 1; i++) {
+      const field = labelField(cellText(cells[i]));
+      if (!field) continue;
+      const value = cellText(cells[i + 1]);
+      if (!value || labelField(value)) continue;
+      if (values[field] == null) values[field] = value;
+      found = true;
+      i++;
+    }
+    if (found) metadataRows.push(row.rowNumber);
+  };
+  if (headerIndex < 0) {
+    rows.forEach(scanLabels);
+    return values.invoiceNumber ? { values, items: [], metadataRows, sheet: sheet.name, summary: true } : null;
+  }
+  rows.slice(0, headerIndex).forEach(scanLabels);
+  const columns = itemHeader(rows[headerIndex].cells || []);
+  const items = [];
+  let inSummary = false;
+  for (const row of rows.slice(headerIndex + 1)) {
+    const cells = row.cells || [];
+    const first = cellText(cells[columns.description]);
+    if (labelField(first)) inSummary = true;
+    if (inSummary) { scanLabels(row); continue; }
+    if (itemHeader(cells)) continue;
+    const get = (field) => columns[field] < 0 ? null : normalizeScalar(sheetNumericText(cells[columns[field]]));
+    const quantity = get('quantity');
+    const unitPrice = get('unitPrice');
+    const amount = get('amount');
+    if (!first) continue;
+    items.push({ description: first, quantity, unitPrice: normalizeMoney(unitPrice), amount: normalizeMoney(amount), source: sheetLineSource(sheet.name, row, columns) });
+  }
+  return { values, items, metadataRows, sheet: sheet.name, headerRow: rows[headerIndex].rowNumber, summary: false };
+}
+
+export function extractSpreadsheetInvoices(sheets) {
+  const labeled = [];
+  const tabular = [];
+  for (const sheet of sheets || []) {
+    // A horizontal invoice table has multiple metadata headings in one row.
+    const hasTabularHeader = (sheet.rows || []).some((row) => {
+      const labels = (row.cells || []).map(cellText).map(normalizeHeader).filter(Boolean);
+      return labels.length >= 2 && labels.every((label) => Object.values(headerAliases).some((aliases) => aliases.includes(label))) && labels.filter((label) => labelField(label)).length >= 2;
+    });
+    if (hasTabularHeader) tabular.push(sheet);
+    else {
+      const parsed = extractLabeledSheet(sheet);
+      if (parsed) labeled.push(parsed);
+    }
+  }
+  const invoices = extractTabularInvoices(tabular);
+  const primary = labeled.filter((part) => !part.summary && (part.items.length || part.values.invoiceNumber));
+  for (const part of primary) {
+    const source = { kind: 'spreadsheet', sheet: part.sheet, headerRow: part.headerRow, rows: part.items.map((item) => item.source.row), metadataRows: part.metadataRows };
+    const invoice = invoiceFromValues({ ...part.values, lineItems: part.items }, source);
+    const existing = invoices.find((other) => invoice.invoiceNumber && other.invoiceNumber?.toLowerCase() === invoice.invoiceNumber.toLowerCase() &&
+      (!invoice.supplierName || !other.supplierName || invoice.supplierName.toLowerCase() === other.supplierName.toLowerCase()));
+    if (!existing) invoices.push(invoice);
+    else for (const field of metadataFields) if (existing[field] == null) existing[field] = invoice[field];
+  }
+  for (const part of labeled.filter((entry) => entry.summary)) {
+    const summary = invoiceFromValues(part.values, null);
+    const existing = invoices.find((invoice) => invoice.invoiceNumber && invoice.invoiceNumber.toLowerCase() === summary.invoiceNumber?.toLowerCase() &&
+      (!summary.supplierName || !invoice.supplierName || summary.supplierName.toLowerCase() === invoice.supplierName.toLowerCase()));
+    if (existing) {
+      for (const field of metadataFields) if (existing[field] == null) existing[field] = summary[field];
+      (existing.source.summarySheets ||= []).push(part.sheet);
+    } else invoices.push({ ...summary, source: { kind: 'spreadsheet', sheet: part.sheet, rows: [], metadataRows: part.metadataRows } });
+  }
+  // Spreadsheet cells can contain placeholders or malformed numeric text.
+  // Keep unavailable values null so validation can report missing fields.
+  for (const invoice of invoices) {
+    for (const field of ['subtotal', 'tax', 'total']) invoice[field] = decimalString(invoice[field]);
+    invoice.currency = /^[A-Z]{3}$/.test(invoice.currency ?? '') ? invoice.currency : null;
+    for (const [index, item] of invoice.lineItems.entries()) {
+      item.unitPrice = decimalString(item.unitPrice);
+      item.amount = decimalString(item.amount);
+      if (item.quantity != null && !/^[-+]?\d+(?:\.\d+)?$/.test(item.quantity)) item.quantity = null;
+      const missingInputs = resolveSpreadsheetAmount(item, invoice.currency);
+      for (const field of missingInputs) invoice.uncertainFields.push(`lineItems.${index}.${field}`);
+      if (['invalid_formula', 'unsupported_formula', 'invalid_value'].includes(item.source?.amount?.state)) {
+        invoice.uncertainFields.push(`lineItems.${index}.amount`);
+      }
+    }
+  }
+  return invoices;
+}
+
 export function spreadsheetsWithoutInvoiceHeaders(sheets) {
-  return (sheets || []).filter((sheet) => (sheet.rows || []).some((row) => row.cells?.some((cell) => cell && (cell.value != null || cell.formula))) && !(sheet.rows || []).some((row) => headerMap(row.cells || []))).map((sheet) => sheet.name);
+  return (sheets || []).filter((sheet) => (sheet.rows || []).some((row) => row.cells?.some((cell) => cell && (cell.value != null || cell.formula))) && !(sheet.rows || []).some((row) => headerMap(row.cells || []) || itemHeader(row.cells || [])) && !extractLabeledSheet(sheet)?.values.invoiceNumber && !/^(notes|instructions|readme)$/i.test(sheet.name)).map((sheet) => sheet.name);
 }
 
 export function mergePageInvoices(pages) {
-  const found = pages.filter((page) => page.text).map((page) => ({ page: page.page, invoice: extractInvoice(page.text) }));
+  const found = pages.filter((page) => page.text).map((page) => ({
+    page: page.page,
+    invoice: extractInvoice(page.text, [], { ocr: Boolean(page.source?.includes('ocr')), headerOcr: page.headerOcr }),
+  }));
   const merged = normalizeInvoice({});
   for (const { page, invoice } of found) {
     for (const field of ['invoiceNumber', 'invoiceDate', 'supplierName', 'customerName', 'subtotal', 'tax', 'total', 'currency']) if (merged[field] == null && invoice[field] != null) merged[field] = invoice[field];
-    for (const item of invoice.lineItems) merged.lineItems.push({ ...item, source: { page } });
+    const offset = merged.lineItems.length;
+    for (const field of invoice.uncertainFields) {
+      const adjusted = field.replace(/^lineItems\.(\d+)\./, (_, index) => `lineItems.${Number(index) + offset}.`);
+      if (!merged.uncertainFields.includes(adjusted)) merged.uncertainFields.push(adjusted);
+    }
+    for (const item of invoice.lineItems) merged.lineItems.push({ ...item, source: { ...(item.source || {}), page } });
+  }
+  const totals = new Set(found.map(({ invoice }) => invoice.total).filter((value) => value != null));
+  if (totals.size > 1 || found.some(({ invoice }) => invoice.uncertainFields.includes('total'))) {
+    merged.total = null;
+    if (!merged.uncertainFields.includes('total')) merged.uncertainFields.push('total');
+  }
+  for (const field of ['subtotal', 'tax', 'currency']) {
+    const values = new Set(found.map(({ invoice }) => invoice[field]).filter((value) => value != null));
+    if (values.size > 1 || found.some(({ invoice }) => invoice.uncertainFields.includes(field) && invoice[field] != null)) {
+      merged[field] = null;
+      if (!merged.uncertainFields.includes(field)) merged.uncertainFields.push(field);
+    } else if (values.size === 1) {
+      merged.uncertainFields = merged.uncertainFields.filter((item) => item !== field);
+    }
   }
   merged.source = { kind: 'document', pages: found.map(({ page }) => page) };
   return merged;
+}
+
+// Keep provider values and use only explicitly recognized source values for
+// missing fields. An existing provider line-item list remains untouched.
+export function fillMissingInvoiceFields(invoice, pages) {
+  const local = mergePageInvoices(pages);
+  const result = { ...invoice };
+  const hasOcr = pages.some((page) => page.source?.includes('ocr'));
+  if (hasOcr) {
+    if (pages.some((page) => page.headerOcr?.source === 'image_header')) {
+      for (const field of ['supplierName', 'customerName']) {
+        result[field] = local[field];
+        if (!local[field]) result.uncertainFields = [...new Set([...(result.uncertainFields || []), field])];
+      }
+    }
+    // An OCR currency glyph alone is not reliable evidence of a currency.
+    if (!local.currency) {
+      result.currency = null;
+      result.uncertainFields = [...new Set([...(result.uncertainFields || []), 'currency'])];
+    }
+    const descriptionFlags = (result.lineItems || []).map((_, index) => `lineItems.${index}.description`);
+    result.uncertainFields = [...new Set([...(result.uncertainFields || []), ...descriptionFlags])];
+    // Keep incomplete OCR article rows grounded in their observed columns.
+    // A provider must not fill missing quantities or prices by calculation.
+    if (local.lineItems.some((line) => line.source?.articleCode && (line.quantity == null || line.unitPrice == null))) {
+      result.lineItems = local.lineItems;
+      result.uncertainFields = [...new Set([
+        ...result.uncertainFields.filter((field) => !field.startsWith('lineItems.')),
+        ...local.uncertainFields.filter((field) => field.startsWith('lineItems')),
+      ])];
+    }
+  }
+  if (local.uncertainFields.includes('total')) {
+    result.total = null;
+    result.uncertainFields = [...new Set([...(result.uncertainFields || []), 'total'])];
+  }
+  for (const field of ['invoiceNumber', 'invoiceDate', 'supplierName', 'customerName', 'subtotal', 'tax', 'total', 'currency']) {
+    if (result[field] == null && local[field] != null) result[field] = local[field];
+  }
+  if (!result.lineItems?.length && local.lineItems.length) {
+    result.lineItems = local.lineItems;
+    result.uncertainFields = [...new Set([...(result.uncertainFields || []), ...local.uncertainFields.filter((field) => field.startsWith('lineItems'))])];
+  }
+  return normalizeInvoice(result);
 }
 
 export function normalizeInvoice(value) {
@@ -392,12 +708,21 @@ export function normalizeInvoice(value) {
   invoice.lineItems = Array.isArray(value?.lineItems) ? value.lineItems.map((line) => ({
     description: line?.description == null || line.description === '' ? null : String(line.description),
     quantity: line?.quantity == null || line.quantity === '' ? null : String(line.quantity),
-    unitPrice: line?.unitPrice == null || line.unitPrice === '' ? null : normalizeMoney(line.unitPrice),
-    amount: line?.amount == null || line.amount === '' ? null : normalizeMoney(line.amount),
+    unitPrice: line?.unitPrice == null || line.unitPrice === '' ? null : normalizeLinePrice(line.unitPrice, line.source),
+    amount: line?.amount == null || line.amount === '' ? null : line.source?.amount?.kind === 'calculated' && decimalString(line.amount) != null ? String(line.amount) : normalizeMoney(line.amount),
     ...(line?.source ? { source: line.source } : {}),
   })) : [];
   invoice.uncertainFields = Array.isArray(value?.uncertainFields) ? value.uncertainFields.map(String) : [];
   invoice.source = value?.source ?? null;
+  for (const field of ['discount', 'additionalCharges']) {
+    if (Object.hasOwn(value || {}, field)) invoice[field] = value[field] == null || value[field] === '' ? null : normalizeMoney(value[field]);
+  }
+  if (Array.isArray(value?.taxes)) invoice.taxes = value.taxes.map((tax) => ({ name: tax?.name == null ? null : String(tax.name), amount: tax?.amount == null || tax.amount === '' ? null : normalizeMoney(tax.amount) }));
+  if (Array.isArray(value?.otherAdjustments)) invoice.otherAdjustments = value.otherAdjustments.map((adjustment) => ({
+    description: adjustment?.description == null ? null : String(adjustment.description),
+    amount: adjustment?.amount == null || adjustment.amount === '' ? null : normalizeMoney(adjustment.amount),
+    scope: ['subtotal', 'total'].includes(adjustment?.scope) ? adjustment.scope : null,
+  }));
   return invoice;
 }
 

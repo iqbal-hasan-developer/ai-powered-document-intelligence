@@ -1,0 +1,123 @@
+# Proposed submission file list
+
+This inventory is a proposal for the working tree. Include the listed source, tests, fixtures and documentation in the eventual submission. No staging or commits were performed.
+
+## Tracked files
+
+- .env.example
+- .gitattributes
+- .gitignore
+- README.md
+- artifacts/document-intelligence-walkthrough.webm
+- artifacts/walkthrough-preview.png
+- docs/ASSIGNMENT-CHECKLIST.md
+- docs/EVALUATION.md
+- docs/MILESTONE-1-AUDIT.md
+- docs/MILESTONE-2-IMPLEMENTATION.md
+- docs/PROMPTS_AND_AI_DISCLOSURE.md
+- docs/WALKTHROUGH.md
+- index.html
+- package-lock.json
+- package.json
+- samples/demo-invoice.csv
+- scripts/evaluate.js
+- scripts/generate-test-fixtures.mjs
+- scripts/record-walkthrough.mjs
+- server/comparison.js
+- server/duplicates.js
+- server/extract.js
+- server/financial.js
+- server/index.js
+- server/normalization.js
+- server/review.js
+- server/spreadsheet-worker.js
+- server/store.js
+- server/validation.js
+- src/main.jsx
+- src/styles.css
+- tests/api-smoke.test.js
+- tests/comparison.test.js
+- tests/document-processing.test.js
+- tests/duplicates.test.js
+- tests/extract.test.js
+- tests/extraction-contract.test.js
+- tests/fixtures/corrupt.pdf
+- tests/fixtures/corrupt.xlsx
+- tests/fixtures/digital-multipage.pdf
+- tests/fixtures/digital.pdf
+- tests/fixtures/empty.pdf
+- tests/fixtures/invalid-image.png
+- tests/fixtures/invoice.jpg
+- tests/fixtures/invoice.png
+- tests/fixtures/invoice.tiff
+- tests/fixtures/missing-headers.xlsx
+- tests/fixtures/mixed.pdf
+- tests/fixtures/multipage.tiff
+- tests/fixtures/multiple.csv
+- tests/fixtures/multiple.xls
+- tests/fixtures/multiple.xlsx
+- tests/fixtures/poor-quality.png
+- tests/fixtures/scanned-page.png
+- tests/fixtures/scanned.pdf
+- tests/fixtures/too-many-pages.pdf
+- tests/review-api.test.js
+- tests/review-ui.test.js
+- tests/review.test.js
+- tests/validation.test.js
+- vite.config.js
+
+## Currently untracked files
+
+- artifacts/ledgerline-submission-walkthrough.webm
+- docs/DATABASE-SCHEMA.md
+- docs/FINAL-REMEDIATION-REPORT.md
+- docs/MILESTONE-3-IMPLEMENTATION.md
+- docs/REMEDIATION-REPORT.md
+- docs/SUBMISSION-FILES.md
+- evaluation/original-invoices.json
+- scripts/evaluate-original-invoices.js
+- scripts/record-submission-walkthrough.mjs
+- server/deadline.js
+- server/invoice-entities.js
+- server/invoice-totals.js
+- server/ocr-invoice-articles.js
+- server/ocr-invoice-entities.js
+- server/ocr-invoice-financials.js
+- server/ocr-invoice-text.js
+- server/ocr-worker.js
+- server/search.js
+- server/spreadsheet-amounts.js
+- tests/deadline-queue.test.js
+- tests/delete-lifecycle.test.js
+- tests/evaluation.test.js
+- tests/fixtures/filedone-entities.txt
+- tests/fixtures/filedone-ocr.txt
+- tests/fixtures/fynepdf-entities.txt
+- tests/fixtures/invoice-images/invoice_01_clean.png
+- tests/fixtures/invoice-images/invoice_02_scanned.jpg
+- tests/fixtures/invoice-images/invoice_03_multiline.png
+- tests/fixtures/invoice-images/invoice_04_lowcontrast.jpg
+- tests/fixtures/northwind-entities.txt
+- tests/fixtures/parseur-ocr.json
+- tests/fixtures/pdfops-ocr.json
+- tests/fixtures/spreadsheet-originals/invoice_01_standard.xlsx
+- tests/fixtures/spreadsheet-originals/invoice_02_multisheet.xlsx
+- tests/fixtures/spreadsheet-originals/invoice_03_legacy.xls
+- tests/fixtures/spreadsheet-originals/invoice_04_csv.csv
+- tests/image-entities.test.js
+- tests/invoice-entities.test.js
+- tests/invoice-totals.test.js
+- tests/ledgerline-invoice.test.js
+- tests/multilayout-ocr.test.js
+- tests/ocr-invoice.test.js
+- tests/persistence.test.js
+- tests/review-browser.test.js
+- tests/search.test.js
+- tests/spreadsheet-amounts.test.js
+- tests/spreadsheet-invoices.test.js
+
+## Exclude from submission
+
+- ai-powered-document-intelligence/ is a separate nested working directory and is excluded from this proposal.
+- node_modules/, dist/, data/, tmp/, local environment files, logs and generated test outputs are local runtime or build artifacts.
+- Keep the two walkthrough videos and preview image in artifacts/ as listed above.

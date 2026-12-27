@@ -1,0 +1,27 @@
+--- Page 1 [digital] ---
+Sample Company Ltd
+Not a real company. Every name and number here is made up.
+INVOICE
+BILLED TO
+Example Client Inc
+Alex Sample
+40 Test Avenue, Sampletown EX4 0TS
+Invoice number SAMPLE-0042
+Invoice date 1 November 2026
+Due date 30 November 2026
+Order reference PO-1187
+Description Quantity Unit price Amount
+Website design, home and pricing pages 1 1,800.00 1,800.00
+Development, per hour 32 85.00 2,720.00
+Stock photos, license for 12 images 12 9.50 114.00
+Copywriting, per page 6 120.00 720.00
+Hosting, 12 months 1 240.00 240.00
+Domain name, 1 year 2 14.99 29.98
+Training session, half day 1 350.00 350.00
+Subtotal 5,973.98
+VAT, 20% 1,194.80
+Total due 7,168.78
+How to pay
+Bank transfer to Sample Bank, account 0000 1234, sort code 00-00-00.
+Use the invoice number as the payment reference. Amounts are in US dollars.
+Sample file from FynePDF. Free to use for testing. fynepdf.com/samples Page 1 of 1

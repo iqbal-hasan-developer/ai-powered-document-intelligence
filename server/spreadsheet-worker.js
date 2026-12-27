@@ -9,7 +9,12 @@ function serializable(value) {
 }
 
 try {
-  const book = XLSX.readFile(workerData.path, { cellDates: true, cellFormula: true, cellNF: true, WTF: true });
+  const options = { cellDates: true, cellFormula: true, cellNF: true, sheetStubs: true, WTF: true };
+  // Upload paths have no extension. Decode CSV explicitly and retain text
+  // values such as invoice IDs and leading-zero quantities.
+  const book = workerData.format === '.csv'
+    ? XLSX.read(new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(workerData.path)).replace(/^\uFEFF/, ''), { ...options, type: 'string', raw: true })
+    : XLSX.readFile(workerData.path, options);
   if (book.SheetNames.length > workerData.maxSheets) throw new Error(`Workbook has ${book.SheetNames.length} sheets; limit is ${workerData.maxSheets}.`);
   const sheets = book.SheetNames.map((name) => {
     const worksheet = book.Sheets[name];
@@ -23,10 +28,14 @@ try {
     for (let r = range.s.r; r <= range.e.r; r += 1) {
       const cells = [];
       for (let c = range.s.c; c <= range.e.c; c += 1) {
-        const cell = worksheet[XLSX.utils.encode_cell({ r, c })];
+        const address = XLSX.utils.encode_cell({ r, c });
+        const cell = worksheet[address];
         cells.push(cell ? {
-          value: serializable(cell.v),
-          display: cell.w ?? null,
+          address,
+          // SheetJS gives formula stubs a synthetic zero. It is not a cache.
+          value: cell.t === 'z' || cell.t === 'e' ? null : serializable(cell.v),
+          display: cell.t === 'z' || cell.t === 'e' ? null : cell.w ?? null,
+          error: cell.t === 'e' && cell.v != null ? cell.w ?? String(cell.v) : null,
           formula: cell.f ?? null,
           type: cell.t ?? null,
           numberFormat: cell.z ?? null,

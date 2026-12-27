@@ -1,47 +1,31 @@
-# Milestone 1 acceptance checklist
+# Assignment acceptance checklist
 
-Verified on the synthetic fixtures and local toolchain on 2026-12-23. “Complete” means the checked behavior passed in this environment; it does not claim production readiness.
+This checklist describes the current local application. The original assignment covers Tasks 1–7 and nine deliverables. Verification is limited to the local toolchain and the datasets described in [EVALUATION.md](EVALUATION.md).
 
-| Acceptance criterion | Status | Evidence / limit |
+| Task | Implementation and evidence | Scope and limits |
 | --- | --- | --- |
-| Digital PDF extraction | Complete | `tests/document-processing.test.js`; ordered page content and metadata. |
-| Scanned PDF OCR | Complete | Real Poppler render + English Tesseract OCR fixture. |
-| Mixed digital/scanned PDF | Complete | Per-page digital/OCR routing and source metadata. |
-| Multi-page PDF order | Complete | Two-page digital and mixed fixtures preserve page numbers and order. |
-| JPG, PNG, TIFF processing | Complete | Real OCR fixtures for each format; multi-page TIFF also tested. |
-| XLSX, XLS, CSV processing | Complete | Real file fixtures parsed through the production worker path. |
-| Multiple sheets and rows | Complete | Two-sheet workbooks, multiple rows, blank row, and row provenance asserted. |
-| Line item description/quantity/unit price/amount | Complete | Nullable normalized shape and spreadsheet extraction tested; no missing values are synthesized. |
-| Consistent extraction structure | Complete | Local and mocked model response use normalized nullable invoice records. |
-| Malformed document errors | Complete | Corrupt PDF/workbook and invalid image rejection tested; API queue remains responsive. |
-| Frontend operational | Complete | Vite production build and Playwright browser walkthrough succeed; extracted record rendered and corrected in UI. |
-| Existing API response compatibility | Complete | API smoke verifies legacy `invoice` alongside additive `invoices`, correction, search, and delete. |
-| Automated processing tests | Complete | 27 tests pass, including real parser fixtures and mocked OpenAI behavior. |
-| Regression tests | Complete | Existing helper tests retained and pass. |
-| Production build | Complete | `npm run build` succeeds. |
-| Documentation and limitations | Complete | README, audit, evaluation, and this checklist updated. |
-| Dependency security review | Complete for current npm audit | `npm audit --json`: 0 findings; upstream SheetJS tarball used. |
+| 1. Document processing | `server/extract.js`, `server/spreadsheet-worker.js`, `tests/document-processing.test.js`, `tests/spreadsheet-invoices.test.js` | Digital and scanned PDF, JPG, PNG, TIFF, XLSX, XLS and CSV. OCR is English. A generated 1,000-page digital PDF was tested with the page cap raised from its default of 100. Large scanned workloads remain unverified. |
+| 2. AI extraction | `server/extract.js`, `server/spreadsheet-amounts.js`, OCR extraction tests | Structured nullable invoice fields and line items, optional OpenAI extraction, local fallback, calculated spreadsheet amounts with provenance. Provider responses are tested with mocks; live provider calls remain unverified. |
+| 3. Validation | `server/validation.js`, `server/duplicates.js`, `server/comparison.js` and corresponding tests | Missing values, numeric and arithmetic checks, duplicate candidates, field-level PDF-to-PDF and PDF-to-spreadsheet comparison. Ambiguous matches remain for review. |
+| 4. Backend API | `server/index.js`, `tests/api-smoke.test.js`, `tests/deadline-queue.test.js` | Upload, status, results, search, corrections, review and retry. Jobs run serially in a single process. |
+| 5. Storage and search | `server/store.js`, `server/search.js`, `tests/persistence.test.js`, `tests/search.test.js` | JSON snapshots and uploaded originals, restart recovery, keyword search and optional embedding similarity. Provider tests use local responses. Relational schema is a proposal. |
+| 6. Frontend | `src/main.jsx`, `tests/review-browser.test.js`, `tests/spreadsheet-invoices.test.js` | Upload, progress, review, correction history, comparisons, search and calculated-amount labels. |
+| 7. Testing and evaluation | `tests/`, `scripts/evaluate.js`, `scripts/evaluate-original-invoices.js`, `evaluation/original-invoices.json` | Synthetic text and parser results plus a separate four-invoice spreadsheet API benchmark. See the evaluation report for definitions and limits. |
 
-## Assignment work map
+## Deliverables
 
-| Brief item | Implementation | Evidence / limit |
-| --- | --- | --- |
-| Task 1: multiple PDFs, images, TIFF, Excel, CSV; multi-page and multi-sheet; poor/corrupt inputs | `server/extract.js`, `server/spreadsheet-worker.js` | Digital PDFs, scanned PDF page OCR, image OCR, and worksheet parsing are implemented. Corrupt/unsupported files produce failed jobs. OCR uses Tesseract English and depends on Poppler for scanned PDFs. |
-| Task 2: invoice fields, line items, JSON; missing/uncertain values | `server/extract.js` | Rules path plus optional OpenAI JSON path; unknown values remain null. LLM call path requires the user's API key and was not live-tested. |
-| Task 3: missing/invalid values, duplicates, arithmetic, manual review | `server/validation.js` | Missing required fields, invalid numeric/date values, subtotal/tax/total mismatch, line-item mismatch, duplicate invoices, and same-invoice cross-document conflicts are flagged. |
-| Task 4: REST API, status, corrections, failed-job retry, background work | `server/index.js` | Upload, list/search, detail, patch, source, and retry endpoints; serial in-process queue. |
-| Task 5: metadata, extracted text, results, errors, history; keyword/semantic search | `server/store.js`, `README.md` | Local JSON persistence with proposed relational schema. Optional vector similarity with OpenAI embeddings; keyword fallback. Not a production database or distributed index. |
-| Task 6: upload, progress, inspect, correct, search | `src/main.jsx`, `src/styles.css` | Browser dashboard with queue polling, filters, detail drawer, source link, issue list, corrections, and reprocess action. |
-| Task 7: tests and evaluation | `tests/`, `scripts/evaluate.js`, `docs/EVALUATION.md` | Automated tests and a synthetic labelled baseline. No production accuracy or scale claim is made. |
-| Deliverable: source repo and setup | root files, `README.md` | Git repository, npm lockfile, setup/run instructions. |
-| Deliverable: architecture and database schema | `README.md` | Architecture flow and relational schema proposal. |
-| Deliverable: recorded walkthrough | `artifacts/document-intelligence-walkthrough.webm`, `docs/WALKTHROUGH.md` | Automated screen recording shows upload, processing, review correction, and search using synthetic data. |
-| Deliverable: AI prompts/disclosure | `docs/PROMPTS_AND_AI_DISCLOSURE.md` | Prompt and assistance disclosure included. |
+| Deliverable | Location |
+| --- | --- |
+| Source repository | Git working tree, application source, lockfile and tests |
+| README and setup | `README.md`, `.env.example` |
+| Architecture and schema | README architecture diagram, `docs/DATABASE-SCHEMA.md` |
+| Working API and frontend | `server/`, `src/` |
+| Processing pipelines | `server/extract.js`, `server/spreadsheet-worker.js` and extraction helpers |
+| Tests and results | `tests/` and final verification summary in `docs/EVALUATION.md` |
+| Evaluation report | `docs/EVALUATION.md`, `evaluation/original-invoices.json` |
+| Walkthrough | `artifacts/ledgerline-submission-walkthrough.webm`, `docs/WALKTHROUGH.md` |
+| AI prompts and disclosure | `docs/PROMPTS_AND_AI_DISCLOSURE.md` |
 
-## Remaining limitations
+## Remaining limits
 
-- A representative labelled document set from the employer was not supplied, so reported extraction accuracy is only for synthetic invoice snippets. OCR fixtures test successful pipeline execution, not field-level OCR accuracy.
-- LLM extraction and embedding behavior requires an API key and external network access; this path has not been tested with a real account.
-- OCR uses English. EXIF rotation is applied to image files; automatic deskew and text-orientation detection are not implemented.
-- Spreadsheet formulas use cached results and are not recalculated. Unusual layouts may be reported as unmapped for review.
-- Production claims for scale, security, uptime, field accuracy, and OCR success rate are outside this local MVP's evidence. The app remains a single-user local demo without authentication, malware scanning, encryption at rest, or a durable distributed queue.
+The local JSON store and serial queue do not provide distributed coordination. The app has not been benchmarked at the scenario's daily volume. The original spreadsheet benchmark covers four labeled files, and the synthetic parser run does not measure end-to-end extraction accuracy for scans. Live AI extraction and semantic search remain unverified. The relational schema is a migration design.

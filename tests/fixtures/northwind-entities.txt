@@ -1,0 +1,14 @@
+--- Page 1 [digital] ---
+INVOICE
+Northwind Fixtures Ltd (fictional company)
+Invoice number: INV-2026-0042
+Invoice date: 15 January 2026
+Payment due: 14 February 2026
+Bill to: Example Customer, 1 Sample Street, Testville
+Description Qty Unit price Amount
+Widget, standard 12 4.50 54.00
+Widget, large 3 9.75 29.25
+Mounting bracket 6 2.20 13.20
+Delivery 1 15.00 15.00
+Total (USD) 111.45
+This is a sample document for software testing. It is not a request for payment.

@@ -3,9 +3,26 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import os from 'node:os';
+import { spawn } from 'node:child_process';
+import PDFDocument from 'pdfkit';
+import { once } from 'node:events';
 import { detectDocumentFormat, extractSpreadsheetInvoices, readDocument, spreadsheetsWithoutInvoiceHeaders } from '../server/extract.js';
+import { operationBudget, runWithDeadline } from '../server/deadline.js';
 
 const fixture = (name) => ({ path: path.resolve('tests/fixtures', name), originalname: name });
+
+function runNode(source, env = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', source], {
+      cwd: process.cwd(), env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+    });
+    let stdout = ''; let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
+    child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
+    child.on('error', reject);
+    child.on('exit', (code) => code === 0 ? resolve(stdout.trim()) : reject(new Error(`Child exited ${code}: ${stderr}`)));
+  });
+}
 
 test('extracts digital PDF pages with order, metadata, and page boundaries', async () => {
   const result = await readDocument(fixture('digital-multipage.pdf'));
@@ -18,14 +35,26 @@ test('extracts digital PDF pages with order, metadata, and page boundaries', asy
 });
 
 test('OCRs a scanned PDF page and tags OCR source/confidence', async () => {
-  const before = new Set((await fs.readdir(os.tmpdir())).filter((name) => name.startsWith('ledgerline-pdf-')));
-  const result = await readDocument(fixture('scanned.pdf'));
-  assert.equal(result.pages.length, 1);
-  assert.equal(result.pages[0].source, 'ocr');
-  assert.match(result.pages[0].text, /SCAN-100/);
-  assert(Number.isFinite(result.pages[0].confidence));
-  const after = new Set((await fs.readdir(os.tmpdir())).filter((name) => name.startsWith('ledgerline-pdf-')));
-  assert.deepEqual([...after].filter((name) => !before.has(name)), []);
+  // Other test files also render PDFs concurrently. Check cleanup in an
+  // isolated temporary directory so their active render folders cannot race us.
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ledgerline-pdf-test-'));
+  try {
+    const source = `
+      import { readDocument } from ${JSON.stringify(new URL('../server/extract.js', import.meta.url).href)};
+      import fs from 'node:fs/promises';
+      import os from 'node:os';
+      const result = await readDocument(${JSON.stringify(fixture('scanned.pdf'))});
+      console.log(JSON.stringify({ result, remaining: await fs.readdir(os.tmpdir()) }));
+    `;
+    const { result, remaining } = JSON.parse(await runNode(source, { TEMP: dir, TMP: dir, TMPDIR: dir }));
+    assert.equal(result.pages.length, 1);
+    assert.equal(result.pages[0].source, 'ocr');
+    assert.match(result.pages[0].text, /SCAN-100/);
+    assert(Number.isFinite(result.pages[0].confidence));
+    assert.deepEqual(remaining.filter((name) => name.startsWith('ledgerline-pdf-')), []);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('uses digital extraction and OCR page by page for a mixed PDF', async () => {
@@ -35,6 +64,125 @@ test('uses digital extraction and OCR page by page for a mixed PDF', async () =>
   assert.equal(result.pages[1].source, 'ocr');
   assert.match(result.pages[0].text, /PDF-001/);
   assert.match(result.pages[1].text, /SCAN-100/);
+});
+
+test('renders and OCRs every page of a fully scanned multipage PDF in order', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ledgerline-scanned-multipage-'));
+  const pdfPath = path.join(tempDir, 'scanned-multipage.pdf');
+  const doc = new PDFDocument({ size: 'LETTER', margin: 54 });
+  const stream = (await import('node:fs')).createWriteStream(pdfPath);
+  doc.pipe(stream);
+  const scannedPage = path.resolve('tests/fixtures/scanned-page.png');
+  doc.image(scannedPage, { fit: [500, 700] });
+  doc.addPage().image(scannedPage, { fit: [500, 700] });
+  doc.end();
+  try {
+    await once(stream, 'finish');
+    const result = await readDocument({ path: pdfPath, originalname: 'scanned-multipage.pdf' });
+    assert.equal(result.metadata.pageCount, 2);
+    assert.deepEqual(result.pages.map((page) => page.page), [1, 2]);
+    assert.deepEqual(result.pages.map((page) => page.source), ['ocr', 'ocr']);
+    assert(result.pages.every((page) => Number.isFinite(page.confidence) && /SCAN-100/.test(page.text)));
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('PDF rendering uses the shorter OCR deadline and refuses to start after it expires', async () => {
+  assert.deepEqual(operationBudget(1250, 10_000, 1000), { timeoutMs: 250, deadlineWins: true });
+  assert.deepEqual(operationBudget(50_000, 8000, 1000), { timeoutMs: 8000, deadlineWins: false });
+  let started = false;
+  await assert.rejects(runWithDeadline(() => { started = true; }, { deadlineAt: 100, timeoutMs: 1000, label: 'fake OCR', now: () => 100 }), { code: 'PROCESSING_DEADLINE' });
+  assert.equal(started, false);
+
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ledgerline-deadline-pdf-'));
+  const pdfPath = path.join(tempDir, 'two-scanned-pages.pdf');
+  const doc = new PDFDocument({ size: 'LETTER', margin: 54 });
+  const stream = (await import('node:fs')).createWriteStream(pdfPath);
+  doc.pipe(stream);
+  const scannedPage = path.resolve('tests/fixtures/scanned-page.png');
+  doc.image(scannedPage, { fit: [500, 700] });
+  doc.addPage().image(scannedPage, { fit: [500, 700] });
+  doc.end();
+  let clock = 500;
+  const rendered = [];
+  const receivedDeadlines = [];
+  const effectiveTimeouts = [];
+  const render = async (_filePath, pageNumber, _bounds, _tempDir, deadlineAt, now) => {
+    rendered.push(pageNumber);
+    receivedDeadlines.push(deadlineAt);
+    effectiveTimeouts.push(operationBudget(deadlineAt, 30_000, now()).timeoutMs);
+    return 'unused.png';
+  };
+  try {
+    await once(stream, 'finish');
+    const result = await readDocument({ path: pdfPath, originalname: 'two-scanned-pages.pdf' }, {
+      deadlineAt: 10_000,
+      ocrDeadlineAt: 2_500,
+      now: () => clock,
+      createOcrProcess: async () => ({ testDouble: true }),
+      renderPdfPage: render,
+      recognize: async () => ({ text: 'placeholder', confidence: 50 }),
+      stopOcrProcess: async () => {},
+    });
+    assert.deepEqual(result.pages.map((page) => page.page), [1, 2]);
+    assert.deepEqual(rendered, [1, 2]);
+    assert.deepEqual(receivedDeadlines, [2_500, 2_500]);
+    assert.deepEqual(effectiveTimeouts, [2_000, 2_000]);
+
+    clock = 3_000;
+    let expiredRenderStarted = false;
+    await assert.rejects(readDocument({ path: pdfPath, originalname: 'two-scanned-pages.pdf' }, {
+      deadlineAt: 10_000,
+      ocrDeadlineAt: 2_500,
+      now: () => clock,
+      renderPdfPage: async () => { expiredRenderStarted = true; return 'unused.png'; },
+      createOcrProcess: async () => ({ testDouble: true }),
+      stopOcrProcess: async () => {},
+    }), { code: 'PROCESSING_DEADLINE' });
+    assert.equal(expiredRenderStarted, false);
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('a timed-out operation is cancelled before the caller receives its deadline error', async () => {
+  let cancelled = false;
+  await assert.rejects(runWithDeadline(() => new Promise(() => {}), {
+    deadlineAt: performance.now() + 15,
+    timeoutMs: 1000,
+    label: 'controlled OCR',
+    cancel: async () => { cancelled = true; },
+  }), { code: 'PROCESSING_DEADLINE' });
+  assert.equal(cancelled, true);
+});
+
+test('processes a generated 1000-page digital PDF in order with the configured large-PDF limit', async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ledgerline-large-pdf-'));
+  const pdfPath = path.join(tempDir, 'synthetic-1000-pages.pdf');
+  const doc = new PDFDocument({ size: 'LETTER', margin: 36, compress: true });
+  const stream = (await import('node:fs')).createWriteStream(pdfPath);
+  doc.pipe(stream);
+  for (let page = 1; page <= 1000; page += 1) {
+    if (page > 1) doc.addPage();
+    const pageLabel = String(page).padStart(4, '0');
+    doc.fontSize(8).text(`LARGE-PAGE-${pageLabel} Invoice Number INV-${pageLabel} Supplier Cedar Works Total 123.45 Currency USD`, 36, 36);
+  }
+  doc.end();
+  try {
+    await once(stream, 'finish');
+    const source = `import { readDocument } from './server/extract.js'; const progress = []; const result = await readDocument({ path: ${JSON.stringify(pdfPath)}, originalname: 'synthetic-1000-pages.pdf' }, { onProgress: (value) => progress.push(value) }); process.stdout.write(JSON.stringify({ total: result.metadata.pageCount, pages: result.pages.map(({page,source,text,error}) => ({page,source,text,error})), lastProgress: progress.at(-1) }));`;
+    const output = JSON.parse(await runNode(source, { MAX_PDF_PAGES: '1000', PDF_TEXT_BATCH_PAGES: '20', PDF_TIMEOUT_MS: '120000', MAX_PDF_PROCESSING_MS: '600000', MAX_PDF_TEXT_CHARS: '10000000' }));
+    assert.equal(output.total, 1000);
+    assert.equal(output.pages.length, 1000);
+    const pageFailures = output.pages.filter((page, index) => page.page !== index + 1 || page.source !== 'digital' || page.error !== null).slice(0, 5);
+    assert.deepEqual(pageFailures, []);
+    assert.match(output.pages[0].text, /LARGE-PAGE-0001/);
+    assert.match(output.pages.at(-1).text, /LARGE-PAGE-1000/);
+    assert.deepEqual(output.lastProgress, { phase: 'extracting_text', pagesCompleted: 1000, pagesTotal: 1000 });
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
 });
 
 test('processes a blank PDF page and rejects corrupt PDF bytes', async () => {

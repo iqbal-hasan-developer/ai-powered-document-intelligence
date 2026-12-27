@@ -1,6 +1,6 @@
 export function decimalString(value) {
   if (value == null || value === '') return null;
-  let input = String(value).trim().replace(/[\s$£€¥]/g, '');
+  let input = String(value).trim().replace(/^(?:INR|USD|GBP|EUR|JPY)\s*/i, '').replace(/[\s$£€¥₹]/g, '');
   let negative = false;
   if (/^\(.*\)$/.test(input)) { negative = true; input = input.slice(1, -1); }
   if (input.startsWith('-')) { negative = true; input = input.slice(1); }
@@ -27,10 +27,20 @@ export function numericValue(value) {
   return Number.isFinite(number) ? number : null;
 }
 
+/** Conservative identity normalization: case and repeated whitespace only. */
+export function normalizeIdentityText(value) {
+  return String(value ?? '').normalize('NFC').trim().toLocaleLowerCase().replace(/\s+/g, ' ');
+}
+
 export function normalizeDate(value) {
   if (value instanceof Date && !Number.isNaN(value.getTime())) return value.toISOString().slice(0, 10);
   const input = String(value ?? '').trim();
   if (!input) return null;
+  const named = input.match(/^(\d{1,2})[ \t]+(January|February|March|April|May|June|July|August|September|October|November|December)[ \t]+(\d{4})$/i);
+  if (named) {
+    const months = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+    return validDate(Number(named[3]), months.indexOf(named[2].toLowerCase()) + 1, Number(named[1]));
+  }
   const iso = input.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
   if (iso) return validDate(Number(iso[1]), Number(iso[2]), Number(iso[3]));
   const slash = input.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/);
